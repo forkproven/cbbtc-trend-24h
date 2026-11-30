@@ -16,6 +16,11 @@
 //     so a trend that cannot pay for its own entry never triggers one.
 //   - Long, and the close is more than 30 bps below the close 120 bars ago:
 //     sell the whole position and wait in cash for the next uptrend.
+//   - Long, and the close has fallen more than 60 bps below the entry
+//     price: sell at once, without waiting for the lookback to flip. The
+//     trend exit can be up to two hours stale; a position that is already
+//     60 bps underwater has falsified the trend it was bought on, and every
+//     further bar of drift is paid for in full.
 //   - Otherwise: do nothing. Most bars change nothing, which is the point.
 //
 // The result on the dev window is a handful of trades that ride the window's
@@ -35,11 +40,21 @@ const LOOKBACK_BARS = 120;
 const ENTER_BPS = 30;
 /** Exit once the lookback return falls past this, in bps below zero. */
 const EXIT_BPS = 30;
+/** Exit at once once the close falls more than this many bps below entry. */
+const ENTRY_STOP_BPS = 60;
 /** Refuse a fill priced more than 1% from the close the order was decided on. */
 const MAX_SLIPPAGE_BPS = 100;
 
 /** Closes of each symbol, oldest first, in the price's own integer scale as float64. */
 const closesBySymbol = new Map<string, number[]>();
+
+/**
+ * The close (same scale as closesBySymbol) at which the current position
+ * was first observed held, per symbol: the entry reference for the
+ * entry-price stop. Recorded on the first bar a position appears, cleared
+ * when the symbol goes flat again.
+ */
+const entryCloseBySymbol = new Map<string, number>();
 
 function recordCloses(batch: Batch): void {
   for (const bar of batch.bars) {
@@ -71,7 +86,10 @@ await runBars({
       if (trend === null) continue;
       const held = state.positions.get(symbol);
       const qty = held === undefined ? 0n : held.qty;
+      const closes = closesBySymbol.get(symbol);
+      const lastClose = closes === undefined ? 0 : closes[closes.length - 1];
       if (qty === 0n) {
+        entryCloseBySymbol.delete(symbol);
         // Flat: an established uptrend earns an entry, sized at all the cash.
         if (trend > ENTER_BPS && state.cash >= BigInt(state.hello.fees.min_notional_quote_units)) {
           orders.push({
@@ -81,14 +99,24 @@ await runBars({
             max_slippage_bps: MAX_SLIPPAGE_BPS,
           });
         }
-      } else if (trend < -EXIT_BPS) {
-        // Long and the two-hour trend has turned down: sell everything.
-        orders.push({
-          side: 'sell',
-          symbol,
-          qty,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        });
+      } else {
+        // Long: remember the entry reference the first bar the position is
+        // seen, then sell everything when either the entry-price stop or
+        // the two-hour trend exit fires.
+        let entryClose = entryCloseBySymbol.get(symbol);
+        if (entryClose === undefined) {
+          entryClose = lastClose;
+          entryCloseBySymbol.set(symbol, entryClose);
+        }
+        const belowEntryBps = entryClose > 0 ? ((entryClose - lastClose) / entryClose) * 10_000 : 0;
+        if (belowEntryBps > ENTRY_STOP_BPS || trend < -EXIT_BPS) {
+          orders.push({
+            side: 'sell',
+            symbol,
+            qty,
+            max_slippage_bps: MAX_SLIPPAGE_BPS,
+          });
+        }
       }
     }
     return orders;
